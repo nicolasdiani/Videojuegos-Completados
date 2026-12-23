@@ -168,6 +168,7 @@
     // ¿la base ya tiene las columnas de "Jugando"? (migración 003)
     async checkPlaying() {
       const { error } = await sb.from('wishlist').select('status').limit(1);
+      if (error && !['42703', 'PGRST204'].includes(error.code)) throw error; // sin conexión ≠ falta la columna
       playColumns = !error;
       return playColumns;
     },

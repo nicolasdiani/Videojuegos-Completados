@@ -25,15 +25,17 @@
   // si la tabla de wishlist no existe todavía (falta correr la migración), Completados sigue andando
   // y si falta la migración de "Jugando" (003), Wishlist y Completados siguen andando
   let wishlistReady = true, playReady = true;
+  // tabla o columna que no existe (migración sin correr); cualquier otro error es de conexión
+  const missingInDb = e => ['42P01', '42703', 'PGRST204', 'PGRST205'].includes(e && e.code);
   async function loadGames() {
     const [g, w] = await Promise.all([
       DB.listGames(),
-      DB.listWishlist().catch(e => { console.error(e); return null; })
+      DB.listWishlist().catch(e => { if (!missingInDb(e)) throw e; console.error(e); return null; })
     ]);
     games = g;
     wishlist = w || [];
     wishlistReady = !!w;
-    playReady = wishlistReady ? await DB.checkPlaying().catch(() => false) : false;
+    playReady = wishlistReady ? await DB.checkPlaying() : false;
   }
 
   /* ---------- utilidades ---------- */
@@ -65,7 +67,7 @@
     return `<span class="mc-badge ${mcScoreClass(mc)}${mini ? ' mini' : ''}" title="Metacritic: ${mc}/100"><span class="mc-m">m</span><span class="mc-score">${mc}</span></span>`;
   }
   function mcBadgeNA() {
-    return `<span class="mc-badge na" title="Sin nota de Metacritic — elige un juego del buscador para autocompletarla"><span class="mc-m">m</span><span class="mc-score">N/A</span></span>`;
+    return `<span class="mc-badge na" title="Sin nota de Metacritic — elegí un juego del buscador para autocompletarla"><span class="mc-m">m</span><span class="mc-score">N/A</span></span>`;
   }
 
   // color candy determinista a partir del título -> carátula generada
@@ -121,6 +123,9 @@
   let acTimer = null, acSeq = 0, acResults = [], acActive = -1;
   let modalExtra = {}; // mc, rawgSlug, releaseYear del juego (guardados o del autofill)
   let extraFromAutofill = false; // true si modalExtra salió de elegir un resultado de RAWG
+  let platformChosen = false;    // true si la plataforma la eligió la persona (o ya estaba guardada)
+  let autoHours = '';            // horas que puso el autocompletado, para reemplazarlas al elegir otro juego
+  const SEARCH_TIMEOUT = 9000;   // si RAWG no contesta, avisar en vez de dejar la rueda girando
 
   /* celular: con el teclado abierto la lista quedaba tapada; al escribir el nombre la búsqueda ocupa
      la pantalla visible (campo arriba, resultados hasta el teclado). Elegir un juego, tocar ← o cerrar
@@ -139,7 +144,13 @@
   }
   function exitSearch() { $('#modalBackdrop').classList.remove('searching'); }
 
-  function hideAc() { const d = $('#acDropdown'); d.hidden = true; d.innerHTML = ''; acActive = -1; }
+  function hideAc() {
+    const d = $('#acDropdown'); d.hidden = true; d.innerHTML = ''; acActive = -1;
+    $('#f_title').setAttribute('aria-expanded', 'false');
+    $('#f_title').removeAttribute('aria-activedescendant');
+  }
+  // corta la búsqueda en curso o por salir (al cerrar, elegir un resultado o borrar el texto)
+  function cancelSearch() { clearTimeout(acTimer); acSeq++; $('#titleSpin').hidden = true; }
 
   function setHint(html) { $('#acHint').innerHTML = html || ''; }
 
@@ -149,7 +160,7 @@
     // si el dato venía de un resultado elegido y el título cambió, ya no corresponde a este juego;
     // si venía guardado (editar), corregir el título no lo borra
     if (extraFromAutofill) { modalExtra = {}; extraFromAutofill = false; $('#f_cover').value = ''; syncCoverPreview(); renderMcField(); }
-    clearTimeout(acTimer);
+    cancelSearch();
     const q = $('#f_title').value.trim();
     setHint('');
     if (q.length < 2) { hideAc(); return; }
@@ -160,14 +171,14 @@
     const seq = ++acSeq; // descarta respuestas de búsquedas viejas
     $('#titleSpin').hidden = false;
     try {
-      const results = await DB.searchGames(q);
+      const results = await Promise.race([DB.searchGames(q), new Promise((_, no) => setTimeout(() => no(new Error('timeout')), SEARCH_TIMEOUT))]);
       if (seq !== acSeq) return;
       acResults = results.filter(g => g.name);
       renderAc();
     } catch (e) {
       if (seq !== acSeq) return;
       console.error(e);
-      setHint('El autocompletado no está disponible ahora — rellena los datos a mano.');
+      setHint('El autocompletado no está disponible ahora — completá los datos a mano.');
       hideAc();
     } finally {
       if (seq === acSeq) $('#titleSpin').hidden = true;
@@ -176,7 +187,8 @@
 
   function renderAc() {
     const d = $('#acDropdown');
-    if (!acResults.length) { d.hidden = false; d.innerHTML = '<div class="ac-empty">Sin resultados — escribe el título a mano</div>'; return; }
+    $('#f_title').setAttribute('aria-expanded', String(!!acResults.length));
+    if (!acResults.length) { d.hidden = false; d.innerHTML = '<div class="ac-empty">Sin resultados — escribí el título a mano</div>'; return; }
     d.innerHTML = acResults.map((g, i) => {
       const yr = (g.released || '').slice(0, 4);
       const plats = (g.platforms || []).map(p => p.platform && p.platform.name).filter(Boolean).slice(0, 3).join(' · ');
@@ -184,11 +196,11 @@
         ? `<img class="ac-thumb" src="${escapeAttr(g.background_image)}" alt="" loading="lazy">`
         : `<div class="ac-thumb"></div>`;
       const mc = g.metacritic ? `<span class="ac-mc ${mcScoreClass(g.metacritic)}">${g.metacritic}</span>` : '';
-      return `<button type="button" class="ac-item" data-i="${i}">
+      return `<button type="button" class="ac-item" role="option" id="ac-${i}" tabindex="-1" data-i="${i}">
         ${thumb}
         <span class="ac-meta">
           <span class="ac-name">${escapeHTML(g.name)}</span>
-          <span class="ac-sub">${[yr, plats].filter(Boolean).join('  ·  ')}</span>
+          <span class="ac-sub">${escapeHTML([yr, plats].filter(Boolean).join('  ·  '))}</span>
         </span>${mc}
       </button>`;
     }).join('');
@@ -200,11 +212,16 @@
   }
 
   function selectGame(g) {
+    cancelSearch();
     $('#f_title').value = g.name;
     if (g.background_image) { clearPendingCover(); $('#f_cover').value = g.background_image; }
     const plat = mapPlatform(g.platforms);
-    if (plat) setSelectValue($('#f_platform'), plat);
-    if (g.playtime && !Number($('#f_hours').value)) $('#f_hours').value = g.playtime;
+    if (plat && !platformChosen) setSelectValue($('#f_platform'), plat);
+    // la duración media sirve para un juego terminado; en "Jugando" las horas son las que llevás vos
+    if (modalMode === 'done') {
+      const h = $('#f_hours');
+      if (!Number(h.value) || h.value === autoHours) h.value = autoHours = g.playtime ? String(g.playtime) : '';
+    }
     modalExtra = {
       mc: g.metacritic || 0,
       rawgSlug: g.slug || '',
@@ -260,7 +277,7 @@
       const mine = email === me.email;
       return `<li>
         <span class="inv-email">${escapeHTML(email)}</span>
-        ${mine ? '<span class="inv-you">Tú</span>' : `<button type="button" class="inv-del" data-email="${escapeAttr(email)}" aria-label="Quitar a ${escapeAttr(email)}" title="Quitar acceso">
+        ${mine ? '<span class="inv-you">Vos</span>' : `<button type="button" class="inv-del" data-email="${escapeAttr(email)}" aria-label="Quitar a ${escapeAttr(email)}" title="Quitar acceso">
           <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>`}
       </li>`;
     }).join('');
@@ -269,7 +286,7 @@
   async function addInvite() {
     const input = $('#f_invite');
     const email = input.value.trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { toast('Escribe un email válido'); input.focus(); return; }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { toast('Escribí un email válido'); input.focus(); return; }
     try {
       await DB.addInvite(email);
     } catch (e) {
@@ -391,8 +408,9 @@
   /* ---------- render: grid ---------- */
   function matchesText(g) {
     if (!filters.q) return true;
-    const q = filters.q.toLowerCase();
-    return (g.title || '').toLowerCase().includes(q) || (g.platform || '').toLowerCase().includes(q);
+    const q = looseKey(filters.q), t = looseKey(g.title);
+    if (!q) return true;
+    return t.includes(q) || t.replace(/ /g, '').includes(q.replace(/ /g, '')) || looseKey(g.platform).includes(q);
   }
 
   function currentList() {
@@ -546,37 +564,39 @@
     renderAll();
   }
 
-  function renderGrid() {
+  function renderGrid(animate = true) {
     renderStats();
     renderActiveFilters();
     const grid = $('#grid');
 
     if (section !== 'done' && !wishlistReady) {
-      grid.innerHTML = emptyHTML('Wishlist sin activar', 'Falta crear la tabla en Supabase: corre supabase/migrations/002_wishlist.sql (ver SETUP.md).', false);
+      grid.innerHTML = emptyHTML('Wishlist sin activar', 'Falta crear la tabla en Supabase: corré supabase/migrations/002_wishlist.sql (ver SETUP.md).', false);
       return;
     }
     if (section === 'play' && !playReady) {
-      grid.innerHTML = emptyHTML('Jugando sin activar', 'Falta un paso en Supabase: corre supabase/migrations/003_jugando.sql (ver SETUP.md).', false);
+      grid.innerHTML = emptyHTML('Jugando sin activar', 'Falta un paso en Supabase: corré supabase/migrations/003_jugando.sql (ver SETUP.md).', false);
       return;
     }
     const list = section === 'wish' ? currentWishList() : section === 'play' ? currentPlayList() : currentList();
     if (list.length === 0) {
       const total = section === 'wish' ? pendingList().length : section === 'play' ? playingList().length : games.filter(inActiveYear).length;
       grid.innerHTML = total > 0
-        ? emptyHTML('Sin resultados', 'Prueba a cambiar los filtros o el buscador.', false)
+        ? emptyHTML('Sin resultados', 'Probá cambiar los filtros o la búsqueda.', false)
         : section === 'wish'
-          ? emptyHTML('Tu wishlist está vacía', 'Guarda aquí los juegos que tienes ganas de jugar.', true, 'Añadir el primero')
+          ? emptyHTML('Tu wishlist está vacía', 'Guardá acá los juegos que tenés ganas de jugar.', true, 'Añadir el primero')
           : section === 'play'
-            ? emptyHTML('No estás jugando nada', 'Toca "Empezar" en un juego de tu wishlist, o empieza uno nuevo.', true, 'Empezar un juego')
-            : emptyHTML(`Aún no hay juegos en ${activeYear === 'all' ? 'tu lista' : activeYear}`, 'Empieza a registrar los juegos que has terminado.', true, 'Añadir el primero');
+            ? emptyHTML('No estás jugando nada', 'Tocá "Empezar" en un juego de tu wishlist, o empezá uno nuevo.', true, 'Empezar un juego')
+            : emptyHTML(`Aún no hay juegos en ${activeYear === 'all' ? 'tu lista' : activeYear}`, 'Empezá a registrar los juegos que terminaste.', true, 'Añadir el primero');
       const ea = $('#emptyAdd');
       if (ea) ea.addEventListener('click', openAddForSection);
       return;
     }
     const render = section === 'wish' ? wishCardHTML : section === 'play' ? playCardHTML : cardHTML;
     grid.innerHTML = list.map(render).join('');
-    // animación de entrada escalonada
-    grid.classList.remove('anim'); void grid.offsetWidth; grid.classList.add('anim');
+    // animación de entrada escalonada (no al escribir en el buscador: parpadeaba en cada letra)
+    grid.classList.remove('anim');
+    if (!animate) return;
+    void grid.offsetWidth; grid.classList.add('anim');
     $$('.card', grid).forEach((c, i) => { c.style.animationDelay = Math.min(i * 45, 600) + 'ms'; });
   }
 
@@ -658,7 +678,7 @@
     $('#top10Sub').textContent = activeYear === 'all' ? 'De todos los años' : 'Año ' + activeYear;
     const list = $('#top10List');
     if (!top.length) {
-      list.innerHTML = '<li class="top10-empty">Todavía no hay juegos con nota. Ponle nota a los que terminaste y aparecen acá.</li>';
+      list.innerHTML = '<li class="top10-empty">Todavía no hay juegos con nota. Poneles nota a los que terminaste y aparecen acá.</li>';
     } else {
       list.innerHTML = top.map(({ g, rank, tie }) => {
         const medal = rank <= 3 ? ` medal-${rank}` : '';
@@ -702,9 +722,12 @@
     section = ['wish', 'play'].includes(next) ? next : 'done';
     try { localStorage.setItem(SECTION_KEY, section); } catch (e) { /* noop */ }
     document.body.dataset.section = section;
-    $('#tabDone').setAttribute('aria-selected', String(section === 'done'));
-    $('#tabPlay').setAttribute('aria-selected', String(section === 'play'));
-    $('#tabWish').setAttribute('aria-selected', String(section === 'wish'));
+    $$('.section-tab').forEach(t => {
+      const on = t.dataset.section === section;
+      t.setAttribute('aria-selected', String(on));
+      t.tabIndex = on ? 0 : -1;
+      if (on) $('#grid').setAttribute('aria-labelledby', t.id);
+    });
     if (section !== prev) resetFilters();
     renderMarquee();
     if (!silent) renderAll();
@@ -721,6 +744,9 @@
 
   /* ---------- diálogos: foco atrapado adentro y devuelto al cerrar ---------- */
   const dialogs = []; // [{ el, prev, cardSel }]
+  let pressedOn = null;
+  document.addEventListener('pointerdown', e => { pressedOn = e.target; }, true);
+  const tappedOutside = (e, backdrop) => e.target === backdrop && (!pressedOn || pressedOn === backdrop);
   function openDialog(backdrop) {
     if (!dialogs.some(d => d.el === backdrop)) {
       const prev = document.activeElement;
@@ -763,6 +789,7 @@
   let completingWish = null;  // pendiente que se está marcando como completado
   let pendingCover = null;    // { blob, url } — imagen elegida del dispositivo, se sube al guardar
   let saving = false;
+  let formSeq = 0;            // cambia cada vez que se abre o cierra el formulario
 
   function clearPendingCover() {
     if (pendingCover) URL.revokeObjectURL(pendingCover.url);
@@ -776,7 +803,8 @@
   function buildYearOptions(selected) {
     const now = new Date().getFullYear();
     const opts = [];
-    for (let y = now + 1; y >= 1985; y--) {
+    if (selected === '') opts.push('<option value="" selected>Sin fecha</option>');
+    for (let y = now + 1; y >= Math.min(1985, Number(selected) || 1985); y--) {
       opts.push(`<option value="${y}" ${String(selected) === String(y) ? 'selected' : ''}>${y}</option>`);
     }
     return opts.join('');
@@ -785,21 +813,24 @@
   // src: datos con los que se rellena el formulario (juego, pendiente o nada)
   function fillForm(mode, src, title) {
     modalMode = mode;
+    formSeq++;
     $('#modalBackdrop').dataset.mode = mode;
     $('#modalBackdrop').dataset.editing = editingId ? '1' : '';
     $('#modalTitle').textContent = title;
     $('#f_title').value = src ? src.title : '';
     $('#f_platform').innerHTML = buildPlatformOptions(src && src.platform ? src.platform : 'PS5');
-    $('#f_date').innerHTML = buildYearOptions(src && src.date ? yearOf(src) : new Date().getFullYear());
+    $('#f_date').innerHTML = buildYearOptions(src && src.date ? yearOf(src) : editingId ? '' : new Date().getFullYear());
     $('#f_hours').value = src && src.hours ? src.hours : '';
-    setRating(src && src.rating ? src.rating : 8);
+    setRating(src && src.rating ? src.rating : editingId ? 0 : 8); // un juego guardado sin nota sigue sin nota
+    platformChosen = !!(src && src.platform);
+    autoHours = '';
     $('#f_cover').value = src ? (src.cover || '') : '';
     const prio = src && src.priority === 'alta' ? 'alta' : 'normal';
     $$('input[name="f_prio"]').forEach(r => { r.checked = r.value === prio; });
     const isNote = mode !== 'done';
     $('#noteLabel').textContent = isNote ? 'Nota' : 'Comentario';
     $('#noteToggleText').textContent = isNote ? 'Añadir nota' : 'Añadir comentario';
-    $('#f_note').placeholder = mode === 'wish' ? 'Por qué lo quieres jugar, quién te lo recomendó…'
+    $('#f_note').placeholder = mode === 'wish' ? 'Por qué lo querés jugar, quién te lo recomendó…'
       : mode === 'play' ? 'Por dónde vas, qué te está pareciendo…' : 'Lo que te pareció…';
     $('#hoursLabel').textContent = mode === 'play' ? 'Horas hasta ahora' : 'Horas';
     modalExtra = src ? { mc: src.mc || 0, rawgSlug: src.rawgSlug || '', releaseYear: src.releaseYear || '' } : {};
@@ -858,7 +889,7 @@
     try {
       const saved = await DB.updateWish(w.id, { ...w, status: 'jugando', startedAt: new Date().toISOString() });
       wishlist[wishlist.indexOf(w)] = saved;
-    } catch (e) { console.error(e); toast('No se pudo empezar — revisa tu conexión'); return; }
+    } catch (e) { console.error(e); toast('No se pudo empezar — revisá tu conexión'); return; }
     renderAll();
     toast(`¡A jugar! ${w.title} está en Jugando`);
   }
@@ -868,9 +899,9 @@
     const w = editingId && wishlist.find(x => x.id === editingId);
     if (!w) return;
     try {
-      const saved = await DB.updateWish(w.id, { ...w, status: 'pendiente' });
+      const saved = await DB.updateWish(w.id, { ...w, status: 'pendiente', hours: Number($('#f_hours').value) || 0, note: $('#f_note').value.trim(), platform: $('#f_platform').value });
       wishlist[wishlist.indexOf(w)] = saved;
-    } catch (e) { console.error(e); toast('No se pudo mover — revisa tu conexión'); return; }
+    } catch (e) { console.error(e); toast('No se pudo mover — revisá tu conexión'); return; }
     renderAll();
     closeModal();
     toast(`${w.title} volvió a la wishlist`);
@@ -896,9 +927,10 @@
 
   function closeModal() {
     exitSearch();
+    formSeq++;
     closeDialog($('#modalBackdrop'));
     editingId = null; completingWish = null;
-    clearPendingCover(); acSeq++;
+    clearPendingCover(); cancelSearch();
   }
 
   function renderMcField() {
@@ -982,7 +1014,7 @@
   async function saveFromModal() {
     if (saving) return;
     const title = $('#f_title').value.trim();
-    if (!title) { $('#f_title').focus(); toast('Pon un título'); return; }
+    if (!title) { $('#f_title').focus(); toast('Poné un título'); return; }
     const dup = dupCheck();
     if (dup && dup.action === 'block') {
       renderDupHint();
@@ -1007,7 +1039,7 @@
           ...common,
           date: $('#f_date').value,
           hours: Number($('#f_hours').value) || 0,
-          rating: Math.round((Number($('#f_ratingNum').value) || 0) * 10) / 10
+          rating: Math.min(10, Math.max(0, Math.round((Number($('#f_ratingNum').value) || 0) * 10) / 10))
         };
 
     const ctx = { mode: modalMode, editingId, completingWish };
@@ -1020,6 +1052,7 @@
       else ctx.moveFrom = dup.item;
     }
     saving = true;
+    const formId = formSeq;
     const btn = $('#btnSave');
     btn.disabled = true; btn.textContent = 'Guardando…';
     let uploaded = '';
@@ -1030,7 +1063,7 @@
     } catch (e) {
       console.error(e);
       if (uploaded) dropCover(uploaded);
-      toast('No se pudo guardar — revisa tu conexión');
+      toast('No se pudo guardar — revisá tu conexión');
       return;
     } finally {
       saving = false;
@@ -1040,7 +1073,7 @@
       activeYear = (activeYear === 'all' || yearOf(data) === 'Sin fecha') ? activeYear : yearOf(data);
     }
     renderAll();
-    closeModal();
+    if (formId === formSeq) closeModal();
   }
 
   async function saveGame(data, ctx) {
@@ -1112,7 +1145,7 @@
       else await DB.deleteGame(item.id);
     } catch (e) {
       console.error(e);
-      toast('No se pudo borrar — revisa tu conexión');
+      toast('No se pudo borrar — revisá tu conexión');
       return;
     }
     if (kind === 'wish') {
@@ -1157,11 +1190,22 @@
       renderAll();
     });
 
-    $('#searchInput').addEventListener('input', e => { filters.q = e.target.value; renderGrid(); });
+    $('#searchInput').addEventListener('input', e => { filters.q = e.target.value; renderGrid(false); });
     $('#filterPlatform').addEventListener('change', e => { filters.platform = e.target.value; renderGrid(); });
     $('#filterRating').addEventListener('change', e => { filters.rating = e.target.value; renderGrid(); });
     $('#filterPriority').addEventListener('change', e => { filters.priority = e.target.value; renderGrid(); });
     $$('.section-tab').forEach(t => t.addEventListener('click', () => { if (t.dataset.section !== section) setSection(t.dataset.section); }));
+
+    // pestañas con flechas del teclado, como espera un lector de pantalla
+    $('.section-tabs').addEventListener('keydown', e => {
+      const tabs = $$('.section-tab'), i = tabs.indexOf(document.activeElement);
+      const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+      if (i < 0 || to === undefined) return;
+      e.preventDefault();
+      const next = tabs[(to + tabs.length) % tabs.length];
+      setSection(next.dataset.section); next.focus();
+    });
+    $('#f_platform').addEventListener('change', () => { platformChosen = true; });
 
     $('#btnReset').addEventListener('click', () => {
       resetFilters();
@@ -1176,7 +1220,7 @@
     $('#btnTop10').addEventListener('click', openTop10);
     $('#btnCloseTop10').addEventListener('click', closeTop10);
     $('#btnTopMore').addEventListener('click', moreTop10);
-    $('#top10Backdrop').addEventListener('click', e => { if (e.target.id === 'top10Backdrop') closeTop10(); });
+    $('#top10Backdrop').addEventListener('click', e => { if (tappedOutside(e, e.currentTarget)) closeTop10(); });
     $('#top10List').addEventListener('click', e => {
       const row = e.target.closest('.t10-row');
       if (!row) return;
@@ -1225,14 +1269,16 @@
     $('#btnDelete').addEventListener('click', deleteCurrent);
     $('#confirmCancel').addEventListener('click', closeConfirm);
     $('#confirmOk').addEventListener('click', confirmDelete);
-    $('#confirmBackdrop').addEventListener('click', e => { if (e.target.id === 'confirmBackdrop') closeConfirm(); });
-    $('#modalBackdrop').addEventListener('click', e => { if (e.target.id === 'modalBackdrop') closeModal(); });
+    $('#confirmBackdrop').addEventListener('click', e => { if (tappedOutside(e, e.currentTarget)) closeConfirm(); });
+    $('#modalBackdrop').addEventListener('click', e => { if (tappedOutside(e, e.currentTarget)) closeModal(); });
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape') {
         if ($('#confirmBackdrop').classList.contains('open')) { closeConfirm(); return; }
+        // con resultados a la vista, Escape cierra primero la lista (y vuelve al formulario)
+        if (!$('#acDropdown').hidden || $('#modalBackdrop').classList.contains('searching')) { cancelSearch(); hideAc(); exitSearch(); return; }
         closeModal(); closeSettings(); closeTop10(); closeInstall();
       }
-      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && $('#modalBackdrop').classList.contains('open')) saveFromModal();
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && dialogs.length && dialogs[dialogs.length - 1].el.id === 'modalBackdrop') saveFromModal();
     });
     $('#f_rating').addEventListener('input', syncRating);
     $('#f_ratingNum').addEventListener('input', () => syncRatingFromNum(false));
@@ -1251,7 +1297,9 @@
       else if (e.key === 'ArrowUp') { e.preventDefault(); acActive = Math.max(acActive - 1, 0); }
       else if (e.key === 'Enter' && acActive >= 0) { e.preventDefault(); selectGame(acResults[acActive]); return; }
       else return;
-      items.forEach((it, i) => it.classList.toggle('active', i === acActive));
+      items.forEach((it, i) => { it.classList.toggle('active', i === acActive); it.setAttribute('aria-selected', String(i === acActive)); });
+      $('#f_title').setAttribute('aria-activedescendant', 'ac-' + acActive);
+      items[acActive].scrollIntoView({ block: 'nearest' });
     });
     $('#f_title').addEventListener('blur', () => setTimeout(() => { hideAc(); exitSearch(); }, 150));
     $('#f_title').addEventListener('keydown', e => {
@@ -1275,7 +1323,7 @@
     });
     $('#btnCloseSettings').addEventListener('click', closeSettings);
     $('#btnCloseSettings2').addEventListener('click', closeSettings);
-    $('#settingsBackdrop').addEventListener('click', e => { if (e.target.id === 'settingsBackdrop') closeSettings(); });
+    $('#settingsBackdrop').addEventListener('click', e => { if (tappedOutside(e, e.currentTarget)) closeSettings(); });
 
     // flechas de horas (de a 1) y nota (de a 0,1); mantener apretado repite
     let repeatT = null, repeatI = null;
@@ -1362,7 +1410,7 @@
         ).join('');
       }
       function open(focusOption) {
-        $$('.select-wrap.cs-open').forEach(w => w !== wrap && w.classList.remove('cs-open'));
+        $$('.select-wrap.cs-open').forEach(w => { if (w !== wrap) { w.classList.remove('cs-open'); w.querySelector('.cs-btn').setAttribute('aria-expanded', 'false'); } });
         buildMenu();
         wrap.classList.add('cs-open');
         btn.setAttribute('aria-expanded', 'true');
@@ -1421,14 +1469,14 @@
     $('#btnGateLogout').textContent = mode === 'error' ? 'Cerrar sesión' : 'Usar otra cuenta';
     err.hidden = !(mode === 'login' && detail);
     if (mode === 'login') {
-      text.textContent = 'Tu registro de juegos terminados. Entra con tu cuenta de Google para ver tu lista.';
+      text.textContent = 'Tu registro de juegos terminados. Entrá con tu cuenta de Google para ver tu lista.';
       err.textContent = detail || '';
     } else if (mode === 'denied') {
-      text.innerHTML = `La cuenta <b>${escapeHTML(detail)}</b> no tiene invitación. Pídele acceso a quien te pasó el link.`;
+      text.innerHTML = `La cuenta <b>${escapeHTML(detail)}</b> no tiene invitación. Pedile acceso a quien te pasó el link.`;
     } else if (mode === 'config') {
-      text.textContent = 'Falta conectar la base de datos: completa js/config.js (ver SETUP.md).';
+      text.textContent = 'Falta conectar la base de datos: completá js/config.js (ver SETUP.md).';
     } else if (mode === 'error') {
-      text.textContent = 'No se pudo conectar. Revisa tu conexión y recarga la página.';
+      text.textContent = 'No se pudo conectar. Revisá tu conexión y recargá la página.';
     } else {
       text.textContent = 'Cargando…';
     }
@@ -1441,7 +1489,7 @@
     const desc = params.get('error_description') || params.get('error');
     if (!desc) return '';
     history.replaceState(null, '', location.pathname);
-    return /invitaci/i.test(desc) ? 'Ese email no está invitado. Pídele acceso a quien te pasó el link.' : desc.replace(/\+/g, ' ');
+    return /invitaci/i.test(desc) ? 'Ese email no está invitado. Pedile acceso a quien te pasó el link.' : desc.replace(/\+/g, ' ');
   }
 
   async function enter(session) {
@@ -1556,8 +1604,12 @@
 
     const haveG = new Set(games.map(gameKey));
     const haveW = new Set([...wishlist, ...games].map(x => looseKey(x.title)));
-    const freshG = gList.filter(g => g && String(g.title || '').trim() && !haveG.has(gameKey(g)));
-    const freshW = wishlistReady ? wList.filter(w => w && String(w.title || '').trim() && !haveW.has(looseKey(w.title))) : [];
+    // deja pasar cada clave una sola vez: tampoco se repite lo que venga dos veces en el archivo
+    const once = (set, key) => !set.has(key) && !!set.add(key);
+    const freshG = gList.filter(g => g && String(g.title || '').trim() && once(haveG, gameKey(g)));
+    const inFile = new Set(freshG.map(g => looseKey(g.title)));
+    const freshW = wishlistReady ? wList.filter(w => w && String(w.title || '').trim()
+      && (w.completedKey || !inFile.has(looseKey(w.title))) && once(haveW, looseKey(w.title))) : [];
     const skipped = gList.length - freshG.length + wList.length - freshW.length;
     if (!freshG.length && !freshW.length) { toast(skipped ? 'Todo eso ya estaba en tu lista' : 'El archivo está vacío'); return; }
 
@@ -1574,7 +1626,7 @@
       }
       if (readyW.length) wishlist.push(...await DB.insertWishes(readyW));
     } catch (e) {
-      console.error(e); renderAll(); toast('No se pudo importar todo — revisa tu conexión'); return;
+      console.error(e); renderAll(); toast('No se pudo importar todo — revisá tu conexión'); return;
     }
     renderAll();
     const parts = [freshG.length && count(freshG.length, "juego", "juegos"), freshW.length && count(freshW.length, "pendiente", "pendientes")].filter(Boolean).join(' y ');
@@ -1612,8 +1664,9 @@
     $('#btnUser').addEventListener('click', e => { e.stopPropagation(); toggleUserMenu(); });
     $('#userMenu').addEventListener('click', e => e.stopPropagation());
     document.addEventListener('click', () => toggleUserMenu(false));
-    document.addEventListener('keydown', e => { if (e.key === 'Escape') toggleUserMenu(false); });
+    document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#userMenu').hidden) { toggleUserMenu(false); $('#btnUser').focus(); } });
     $('#btnExport').addEventListener('click', () => { toggleUserMenu(false); exportGames(); });
+    $('#btnImport').addEventListener('click', () => $('#f_import').click());
     $('#f_import').addEventListener('change', e => {
       const file = e.target.files[0];
       e.target.value = '';
@@ -1676,7 +1729,7 @@
     });
     $('#btnCloseInstall').addEventListener('click', closeInstall);
     $('#btnInstallOk').addEventListener('click', closeInstall);
-    $('#installBackdrop').addEventListener('click', e => { if (e.target.id === 'installBackdrop') closeInstall(); });
+    $('#installBackdrop').addEventListener('click', e => { if (tappedOutside(e, e.currentTarget)) closeInstall(); });
     if (IS_ANDROID && 'serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(e => console.warn('sw', e));
     renderInstall();
   }
@@ -1693,8 +1746,9 @@
     try { saved = localStorage.getItem(SECTION_KEY) || 'done'; } catch (e) { /* noop */ }
     setSection(saved, true);
     enhanceSelects();
-    document.addEventListener('click', () => $$('.select-wrap.cs-open').forEach(w => w.classList.remove('cs-open')));
-    document.addEventListener('keydown', e => { if (e.key === 'Escape') $$('.select-wrap.cs-open').forEach(w => w.classList.remove('cs-open')); });
+    const closeSelects = () => $$('.select-wrap.cs-open').forEach(w => { w.classList.remove('cs-open'); w.querySelector('.cs-btn').setAttribute('aria-expanded', 'false'); });
+    document.addEventListener('click', closeSelects);
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSelects(); });
     renderMarquee();
 
     if (!DB || !DB.configured) { showGate('config'); return; }
